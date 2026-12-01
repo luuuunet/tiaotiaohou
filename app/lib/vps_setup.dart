@@ -465,6 +465,9 @@ Wants=network-online.target
 ExecStart=/usr/bin/env python3 /opt/tiaotiaohou/landing.py
 Restart=always
 RestartSec=2
+LimitNOFILE=1048576
+LimitNPROC=65535
+TasksMax=infinity
 Environment=TTM_PORT=8444
 Environment=TTM_TLS_PORT=8443
 Environment=TTM_ORIGIN_PORT=443

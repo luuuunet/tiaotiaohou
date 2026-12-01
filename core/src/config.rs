@@ -153,6 +153,11 @@ impl Config {
         self.has_udp() && self.exit_via != "vps" && is_game_port(port)
     }
 
+    /// 聊天、远程桌面、邮箱这些长连接不进橙云。有落地 IP 时用 TLS 直连 VPS 的 443。
+    pub fn direct_for_interactive(&self, host: &str, port: u16) -> bool {
+        self.exit_via != "vps" && self.has_udp() && (is_interactive_host(host) || is_interactive_port(port))
+    }
+
     pub fn exit_for(&self, host: &str, port: u16) -> &str {
         if self.should_direct_vps(port) {
             return "vps";
@@ -261,11 +266,64 @@ fn is_mainland(host: &str) -> bool {
     ROOTS.iter().any(|root| host_matches(host, root))
 }
 
-/// Cursor 这类双向长连接。走 HTTP/3 时 Cloudflare 会中途重置，客户端就一直 Reconnect。
+/// 会一直挂着一条双向连接的服务。橙云中途重置时，软件就会显示重连。
 pub fn is_interactive_host(host: &str) -> bool {
     let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    const MARKS: &[&str] = &["cursor.sh", "cursor.com", "cursorapi.com", "cursor-cdn.com"];
-    MARKS.iter().any(|mark| host == *mark || host.strip_suffix(mark).is_some_and(|rest| rest.ends_with('.')))
+    const MARKS: &[&str] = &[
+        "cursor.sh",
+        "cursor.com",
+        "cursorapi.com",
+        "cursor-cdn.com",
+        "slack.com",
+        "slack-edge.com",
+        "slack-msgs.com",
+        "discord.com",
+        "discord.gg",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "telegram.org",
+        "t.me",
+        "whatsapp.com",
+        "whatsapp.net",
+        "signal.org",
+        "line.me",
+        "line-apps.com",
+        "zoom.us",
+        "zoom.com",
+        "zoomgov.com",
+        "teams.microsoft.com",
+        "skype.com",
+        "messenger.com",
+        "push.apple.com",
+        "icloud.com",
+        "me.com",
+        "openai.com",
+        "chatgpt.com",
+        "anthropic.com",
+        "claude.ai",
+        "githubcopilot.com",
+        "notion.so",
+        "notion.com",
+        "figma.com",
+        "linear.app",
+        "meet.google.com",
+        "teamviewer.com",
+        "anydesk.com",
+        "rustdesk.com",
+        "tailscale.com",
+        "matrix.org",
+        "element.io",
+        "dropbox.com",
+        "office365.com",
+        "outlook.com",
+        "outlook.office.com",
+    ];
+    MARKS.iter().any(|mark| host_matches(&host, mark))
+}
+
+pub fn is_interactive_port(port: u16) -> bool {
+    matches!(port, 22 | 465 | 587 | 993 | 995 | 3389 | 5222 | 5223 | 5228 | 5900 | 6667 | 6697 | 9418)
 }
 
 pub fn is_stream_host(host: &str) -> bool {
@@ -366,6 +424,14 @@ mod tests {
     #[test]
     fn cursor_uses_the_stable_lane() {
         assert!(super::is_interactive_host("api2.cursor.sh"));
+        let cdn = Config::parse(
+            r#"{"endpoint":"https://vpn.example.com","token":"abc","socks_port":1080,"http_port":8080,"exit_via":"cdn","udp_host":"203.0.113.8"}"#,
+        )
+        .unwrap();
+        assert!(cdn.direct_for_interactive("api2.cursor.sh", 443));
+        assert!(cdn.direct_for_interactive("wss-primary.slack.com", 443));
+        assert!(cdn.direct_for_interactive("mail.example.com", 993));
+        assert!(!cdn.direct_for_interactive("example.com", 443));
         assert!(super::is_interactive_host("api2.cursor.com"));
         assert!(super::is_stream_host("repo42.cursor.sh"));
         assert!(!super::is_interactive_host("example.com"));

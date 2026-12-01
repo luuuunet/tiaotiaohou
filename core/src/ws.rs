@@ -40,11 +40,43 @@ pub async fn open_or_return(
         Ok(socket) => socket,
         Err(err) => return Some((reply, err)),
     };
+    relay(socket, reply).await;
+    None
+}
+
+/// 直接连落地服务器的 443。外面是正常 HTTPS，不经过橙云，也不走明文。
+pub async fn open_via_origin(cfg: &Config, addr: std::net::SocketAddr, host: &str, port: u16) -> Result<Tunnel, String> {
+    let url = format!("{}/rsq/v1/ws", cfg.origin.replace("https://", "wss://"));
+    let mut request = url.into_client_request().map_err(|err| format!("地址不合法: {err}"))?;
+    let headers = request.headers_mut();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", cfg.token).parse().map_err(|_| "令牌不能放进请求头")?,
+    );
+    headers.insert("x-rsq-host", host.parse().map_err(|_| "主机名不能放进请求头")?);
+    headers.insert("x-rsq-port", port.to_string().parse().unwrap());
+    headers.insert("x-rsq-exit", "direct".parse().unwrap());
+    let socket = dial_pinned(cfg, request, addr).await?;
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        relay(socket, tx).await;
+    });
+    match tokio::time::timeout(Duration::from_secs(12), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("隧道中断".into()),
+        Err(_) => Err("隧道握手超时".into()),
+    }
+}
+
+async fn relay(
+    socket: tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>,
+    reply: oneshot::Sender<Result<Tunnel, String>>,
+) {
     let (mut write, mut read) = socket.split();
     let (up_tx, mut up_rx) = mpsc::channel::<Bytes>(crate::relay::PIPE_QUEUE);
     let (down_tx, down_rx) = mpsc::channel::<Bytes>(crate::relay::PIPE_QUEUE);
     if reply.send(Ok(Tunnel { tx: up_tx, rx: down_rx })).is_err() {
-        return None;
+        return;
     }
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -88,7 +120,6 @@ pub async fn open_or_return(
             }
         }
     }
-    None
 }
 
 async fn connect(

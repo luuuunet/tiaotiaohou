@@ -6,7 +6,7 @@ use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsConnector;
@@ -66,9 +66,26 @@ pub async fn open(cfg: Config, host: String, port: u16, reply: oneshot::Sender<R
     }
 }
 
+pub async fn open_plain(cfg: &Config, host: &str, port: u16) -> Result<Tunnel, String> {
+    let (ip, _) = cfg.udp_endpoint()?;
+    let origin = SocketAddr::new(ip.parse().map_err(|_| "落地地址不是 IP")?, 443);
+    if let Ok(tunnel) = crate::ws::open_via_origin(cfg, origin, host, port).await {
+        return Ok(tunnel);
+    }
+    let stream = dial_tls(cfg, &ip, 8443).await?;
+    finish_open(stream, cfg, host, port).await
+}
+
 async fn open_inner(cfg: Config, host: String, port: u16) -> Result<Tunnel, String> {
-    let mut stream = dial(&cfg).await?;
-    let buf = encode_open(&cfg.token, &host, port)?;
+    let stream = dial(&cfg).await?;
+    finish_open(stream, &cfg, &host, port).await
+}
+
+async fn finish_open<S>(mut stream: S, cfg: &Config, host: &str, port: u16) -> Result<Tunnel, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let buf = encode_open(&cfg.token, host, port)?;
     tokio::time::timeout(OP, stream.write_all(&buf))
         .await
         .map_err(|_| "VPS 握手超时".to_string())?
@@ -173,6 +190,22 @@ pub async fn udp_send(cfg: &Config, sock: &UdpSocket, host: &str, port: u16, pay
         .await
         .map_err(|err| format!("VPS UDP 失败: {err}"))?;
     Ok(())
+}
+
+async fn dial_tls(cfg: &Config, host: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    install_crypto();
+    let addr = SocketAddr::new(host.parse().map_err(|_| "落地地址不是 IP")?, port);
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| "落地 TLS 超时".to_string())?
+        .map_err(|err| format!("落地 TLS 失败: {err}"))?;
+    crate::relay::tune(&tcp);
+    let name = ServerName::try_from(cfg.host.clone()).map_err(|_| "VPS 主机名不合法".to_string())?;
+    let tls = TlsConnector::from(Arc::new(tls_insecure()?));
+    tokio::time::timeout(Duration::from_secs(10), tls.connect(name, tcp))
+        .await
+        .map_err(|_| "落地 TLS 超时".to_string())?
+        .map_err(|err| format!("落地 TLS 失败: {err}"))
 }
 
 async fn dial(cfg: &Config) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {

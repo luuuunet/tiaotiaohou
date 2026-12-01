@@ -96,34 +96,75 @@ async function openExit(
   return { socket, prefix: raw.subarray(1).slice() };
 }
 
+const WS_CHUNK = 16 * 1024;
+const WS_HIGH = 256 * 1024;
+
+function queuedBytes(ws: WebSocket): number | null {
+  const amount = (ws as WebSocket & { bufferedAmount?: number }).bufferedAmount;
+  return typeof amount === "number" ? amount : null;
+}
+
+async function sendToClient(ws: WebSocket, data: Uint8Array): Promise<void> {
+  for (let offset = 0; offset < data.byteLength; offset += WS_CHUNK) {
+    const end = Math.min(offset + WS_CHUNK, data.byteLength);
+    const copy = new Uint8Array(end - offset);
+    copy.set(data.subarray(offset, end));
+    let spins = 0;
+    for (;;) {
+      const queued = queuedBytes(ws);
+      if (queued === null || queued <= WS_HIGH) break;
+      if (ws.readyState !== WebSocket.OPEN || spins++ > 400) throw new Error("websocket stalled");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    ws.send(copy);
+  }
+}
+
 async function bind(server: WebSocket, socket: ReturnType<typeof connect>, prefix: Uint8Array): Promise<void> {
   const writer = socket.writable.getWriter();
   const reader = socket.readable.getReader();
+  let chain = Promise.resolve();
+  let failed = false;
+  const fail = () => {
+    failed = true;
+    try {
+      server.close();
+    } catch {
+      // 连接已经关了。
+    }
+  };
   const writing = new Promise<void>((resolve) => {
     server.addEventListener("message", (event) => {
+      if (failed) return;
       const data = event.data;
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array();
-      if (bytes.byteLength) writer.write(bytes).catch(() => server.close());
+      if (!(data instanceof ArrayBuffer) || data.byteLength === 0) return;
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(new Uint8Array(data));
+      chain = chain
+        .then(async () => {
+          if (!failed) await writer.write(copy);
+        })
+        .catch(() => fail());
     });
     server.addEventListener("close", () => resolve());
     server.addEventListener("error", () => resolve());
   });
   const reading = (async () => {
     try {
-      if (prefix.byteLength) server.send(prefix);
-      while (true) {
+      if (prefix.byteLength) await sendToClient(server, prefix);
+      while (!failed) {
         const next = await reader.read();
         if (next.done) break;
-        if (next.value?.byteLength) server.send(next.value);
+        if (next.value?.byteLength) await sendToClient(server, next.value);
       }
     } catch {
       // 对端已断开，下面统一关闭。
     }
-    server.close();
+    fail();
   })();
   await Promise.race([writing, reading]);
   await writer.close().catch(() => undefined);
-  server.close();
+  fail();
 }
 
 async function fetchByIp(

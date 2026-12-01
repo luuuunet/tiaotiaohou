@@ -6,8 +6,10 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import resource
 import socket
 import ssl
+import time
 from pathlib import Path
 
 import base64
@@ -22,12 +24,21 @@ TOKEN_FILE = Path(os.environ.get("TTM_TOKEN_FILE", "/etc/tiaotiaohou/token"))
 CERT_FILE = Path(os.environ.get("TTM_CERT_FILE", "/etc/tiaotiaohou/cert.pem"))
 KEY_FILE = Path(os.environ.get("TTM_KEY_FILE", "/etc/tiaotiaohou/key.pem"))
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BACKLOG = int(os.environ.get("TTM_BACKLOG", "8192"))
+MAX_SESSIONS = int(os.environ.get("TTM_MAX_SESSIONS", "20000"))
+MAX_UDP_FLOWS = int(os.environ.get("TTM_MAX_UDP", "10000"))
+MAX_FRAME = 1024 * 1024
+UDP_IDLE_SECONDS = 300
+_sessions = 0
+_token_cache = ("", 0.0)
 
 
 def blocked(host: str, port: int) -> bool:
     if host == "__health__":
         return False
     if port <= 0 or port > 65535 or port == 25:
+        return True
+    if not host or len(host) > 253 or any(c.isspace() or ord(c) < 32 or c in "/\\#?@" for c in host):
         return True
     try:
         ip = ipaddress.ip_address(host)
@@ -65,11 +76,54 @@ async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
 
 
 def token_ok(got: str) -> bool:
-    expected = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    global _token_cache
+    expected, stamp = _token_cache
+    now = time.monotonic()
+    if not expected or now - stamp > 2:
+        try:
+            expected = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            expected = ""
+        _token_cache = (expected, now)
     return bool(expected) and got == expected
 
 
+def try_acquire() -> bool:
+    global _sessions
+    if _sessions >= MAX_SESSIONS:
+        return False
+    _sessions += 1
+    return True
+
+
+def release() -> None:
+    global _sessions
+    if _sessions:
+        _sessions -= 1
+
+
+def raise_nofile() -> None:
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 1048576
+        ceiling = hard if hard > 0 else target
+        want = min(target, ceiling)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, max(hard, want)))
+        print(f"nofile {want}", flush=True)
+    except Exception as err:
+        print(f"nofile unchanged: {err}", flush=True)
+
+
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    if not try_acquire():
+        try:
+            writer.write(b"\x00")
+            await writer.drain()
+        except Exception:
+            pass
+        writer.close()
+        return
     remote = None
     try:
         version = (await read_exact(reader, 1))[0]
@@ -98,7 +152,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             writer.write(b"\x01")
             await writer.drain()
             return
-        remote_reader, remote_writer = await asyncio.open_connection(host, port)
+        remote_reader, remote_writer = await open_target(host, port)
         remote = remote_writer
         writer.write(b"\x01")
         await writer.drain()
@@ -111,6 +165,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             except Exception:
                 pass
     finally:
+        release()
         writer.close()
         if remote is not None:
             remote.close()
@@ -149,49 +204,118 @@ def parse_udp(data: bytes) -> tuple[str, str, int, bytes] | None:
 def pack_udp(host: str, port: int, payload: bytes) -> bytes:
     try:
         ip = ipaddress.ip_address(host)
-        if ip.version == 4:
-            return b"\x02\x01" + ip.packed + port.to_bytes(2, "big") + payload
     except ValueError:
-        pass
+        ip = None
+    if ip is not None and ip.version == 4:
+        return b"\x02\x01" + ip.packed + port.to_bytes(2, "big") + payload
+    if ip is not None and ip.version == 6:
+        return b"\x02\x04" + ip.packed + port.to_bytes(2, "big") + payload
     hb = host.encode("utf-8")
     return b"\x02\x03" + bytes([len(hb)]) + hb + port.to_bytes(2, "big") + payload
+
+
+def parse_udp_frame(data: bytes) -> tuple[str, int, bytes] | None:
+    """一条 UDP。格式和 pack_udp 相同，包在 TLS 里，不走明文端口。"""
+    if len(data) < 8 or data[0] != 2:
+        return None
+    atyp = data[1]
+    if atyp == 1 and len(data) >= 8:
+        host = ".".join(str(b) for b in data[2:6])
+        port = int.from_bytes(data[6:8], "big")
+        return host, port, data[8:]
+    if atyp == 4 and len(data) >= 20:
+        host = str(ipaddress.IPv6Address(data[2:18]))
+        port = int.from_bytes(data[18:20], "big")
+        return host, port, data[20:]
+    if atyp == 3:
+        n = data[2]
+        if n <= 0 or len(data) < 5 + n:
+            return None
+        host = data[3 : 3 + n].decode("utf-8", "replace")
+        port = int.from_bytes(data[3 + n : 5 + n], "big")
+        return host, port, data[5 + n :]
+    return None
 
 
 class UdpHub(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
         self.nats: dict[tuple[str, int], asyncio.DatagramTransport] = {}
-        self.clients: dict[int, tuple[str, int]] = {}
+        self.seen: dict[tuple[str, int], float] = {}
+        self.dns: dict[tuple[str, int], tuple] = {}
+        self.dns_at: dict[tuple[str, int], float] = {}
+        self._reaper = False
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
+        if not self._reaper:
+            self._reaper = True
+            asyncio.get_running_loop().create_task(self.reap())
+
+    def touch(self, client: tuple[str, int]) -> None:
+        self.seen[client] = time.monotonic()
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if len(data) > 65535:
+            return
         parsed = parse_udp(data)
         if parsed is None:
             return
         token, host, port, payload = parsed
         if not token_ok(token) or blocked(host, port):
             return
+        self.touch(addr)
         asyncio.get_running_loop().create_task(self.forward(addr, host, port, payload))
 
-    async def forward(self, client: tuple[str, int], host: str, port: int, payload: bytes) -> None:
-        loop = asyncio.get_running_loop()
+    async def resolve(self, host: str, port: int):
+        key = (host, port)
+        now = time.monotonic()
+        cached = self.dns.get(key)
+        if cached is not None and now - self.dns_at.get(key, 0) < 60:
+            return cached
         try:
-            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-            dest = infos[0][4]
+            ipaddress.ip_address(host)
+            found = (host, port)
+        except ValueError:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+            found = infos[0][4]
+        if blocked(str(found[0]), port):
+            raise OSError("blocked")
+        self.dns[key] = found
+        self.dns_at[key] = now
+        return found
+
+    async def forward(self, client: tuple[str, int], host: str, port: int, payload: bytes) -> None:
+        try:
+            dest = await self.resolve(host, port)
         except Exception:
             return
         nat = self.nats.get(client)
         if nat is None:
+            if len(self.nats) >= MAX_UDP_FLOWS:
+                return
             proto = ClientNat(self, client)
-            transport, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=("0.0.0.0", 0))
+            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: proto, local_addr=("0.0.0.0", 0)
+            )
             self.nats[client] = transport
             nat = transport
+        self.touch(client)
         try:
             nat.sendto(payload, dest)
         except Exception:
             pass
+
+    async def reap(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            now = time.monotonic()
+            stale = [client for client, seen in self.seen.items() if now - seen > UDP_IDLE_SECONDS]
+            for client in stale:
+                self.seen.pop(client, None)
+                nat = self.nats.pop(client, None)
+                if nat is not None:
+                    nat.close()
 
 
 class ClientNat(asyncio.DatagramProtocol):
@@ -204,6 +328,7 @@ class ClientNat(asyncio.DatagramProtocol):
             return
         host, port = addr[0], addr[1]
         try:
+            self.hub.touch(self.client)
             self.hub.transport.sendto(pack_udp(host, port, data), self.client)
         except Exception:
             pass
@@ -254,7 +379,20 @@ async def read_headers(reader: asyncio.StreamReader) -> tuple[str, str, dict[str
 async def open_target(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     if blocked(host, port):
         raise OSError("blocked")
-    return await asyncio.open_connection(host, port)
+    loop = asyncio.get_running_loop()
+    infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=8)
+    last: Exception | None = None
+    for info in infos:
+        sockaddr = info[4]
+        if blocked(str(sockaddr[0]), port):
+            continue
+        try:
+            return await asyncio.wait_for(asyncio.open_connection(sockaddr[0], sockaddr[1]), timeout=12)
+        except Exception as err:
+            last = err
+    if last is not None:
+        raise last
+    raise OSError("blocked")
 
 
 async def handle_tcp_http(req: asyncio.StreamReader, res: asyncio.StreamWriter, host: str, port: int, leftover: bytes) -> None:
@@ -293,6 +431,8 @@ async def read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | Non
         length = int.from_bytes(await reader.readexactly(2), "big")
     elif length == 127:
         length = int.from_bytes(await reader.readexactly(8), "big")
+    if length > MAX_FRAME:
+        raise ValueError("frame too large")
     mask = await reader.readexactly(4) if masked else b""
     payload = await reader.readexactly(length)
     if masked:
@@ -312,8 +452,105 @@ def ws_frame(opcode: int, payload: bytes) -> bytes:
     return header + payload
 
 
+async def handle_ws_udp(req: asyncio.StreamReader, res: asyncio.StreamWriter) -> None:
+    """通话 UDP。每条 WebSocket 二进制帧是一个数据报，外面仍是 TLS。"""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
+    resolved: dict[tuple[str, int], tuple] = {}
+
+    class Nat(asyncio.DatagramProtocol):
+        def datagram_received(self, data: bytes, addr: tuple) -> None:
+            if queue.full():
+                return
+            try:
+                queue.put_nowait(pack_udp(addr[0], addr[1], data))
+            except Exception:
+                pass
+
+    transport, _ = await loop.create_datagram_endpoint(lambda: Nat(), local_addr=("0.0.0.0", 0))
+
+    async def dest_for(host: str, port: int):
+        key = (host, port)
+        if key in resolved:
+            return resolved[key]
+        try:
+            ipaddress.ip_address(host)
+            found = (host, port)
+        except ValueError:
+            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+            found = infos[0][4]
+        if blocked(str(found[0]), port):
+            raise OSError("blocked")
+        resolved[key] = found
+        return found
+
+    async def from_client() -> None:
+        try:
+            while True:
+                frame = await read_ws_frame(req)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode in (0, 1, 2) and payload:
+                    parsed = parse_udp_frame(payload)
+                    if parsed is None or len(parsed[2]) > 60000:
+                        continue
+                    host, port, body = parsed
+                    if blocked(host, port):
+                        continue
+                    try:
+                        transport.sendto(body, await dest_for(host, port))
+                    except Exception:
+                        continue
+                elif opcode == 8:
+                    break
+                elif opcode == 9:
+                    res.write(ws_frame(0xA, payload))
+                    await res.drain()
+        except Exception:
+            pass
+        finally:
+            transport.close()
+            try:
+                queue.put_nowait(None)
+            except Exception:
+                pass
+
+    async def from_remote() -> None:
+        try:
+            while True:
+                packet = await queue.get()
+                if packet is None:
+                    break
+                res.write(ws_frame(0x2, packet))
+                await res.drain()
+        except Exception:
+            pass
+
+    await asyncio.gather(from_client(), from_remote())
+
+
+def tune_tcp(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
+    except Exception:
+        pass
+
+
 async def handle_ws(req: asyncio.StreamReader, res: asyncio.StreamWriter, host: str, port: int) -> None:
+    tune_tcp(res)
     remote_r, remote_w = await open_target(host, port)
+    tune_tcp(remote_w)
 
     async def from_client() -> None:
         try:
@@ -358,6 +595,7 @@ async def handle_ws(req: asyncio.StreamReader, res: asyncio.StreamWriter, host: 
 
 
 async def handle_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    held = False
     try:
         method, path, headers, leftover = await read_headers(reader)
         if method == "GET" and path in ("/", "/rsq/v1/health"):
@@ -386,12 +624,17 @@ async def handle_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         host = headers.get("x-rsq-host", "").strip()
         port = int(headers.get("x-rsq-port", "0") or "0")
         upgrade = headers.get("upgrade", "").lower()
-        if path == "/rsq/v1/ws" and upgrade == "websocket":
+        if path in ("/rsq/v1/ws", "/rsq/v1/ws-udp") and upgrade == "websocket":
             key = headers.get("sec-websocket-key", "")
             if not key or not host or blocked(host, port):
                 writer.write(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
                 await writer.drain()
                 return
+            if not try_acquire():
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
+                await writer.drain()
+                return
+            held = True
             accept = ws_accept(key)
             writer.write(
                 (
@@ -402,13 +645,21 @@ async def handle_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 ).encode("ascii")
             )
             await writer.drain()
-            await handle_ws(reader, writer, host, port)
+            if path == "/rsq/v1/ws-udp":
+                await handle_ws_udp(reader, writer)
+            else:
+                await handle_ws(reader, writer, host, port)
             return
         if method == "POST" and path == "/rsq/v1/tcp":
             if not host or blocked(host, port):
                 writer.write(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
                 await writer.drain()
                 return
+            if not try_acquire():
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
+                await writer.drain()
+                return
+            held = True
             await handle_tcp_http(reader, writer, host, port, leftover)
             return
         writer.write(b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nnot found")
@@ -420,6 +671,8 @@ async def handle_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         except Exception:
             pass
     finally:
+        if held:
+            release()
         try:
             writer.close()
         except Exception:
@@ -439,10 +692,11 @@ async def _listen(label: str, factory):
 async def main() -> None:
     if not TOKEN_FILE.exists():
         raise SystemExit(f"缺少令牌文件 {TOKEN_FILE}")
+    raise_nofile()
     loop = asyncio.get_running_loop()
     raw = await _listen(
         f"tiaotiaohou landing tcp 0.0.0.0:{PORT}",
-        lambda: asyncio.start_server(handle, "0.0.0.0", PORT),
+        lambda: asyncio.start_server(handle, "0.0.0.0", PORT, backlog=BACKLOG),
     )
     tls = None
     origin = None
@@ -450,12 +704,12 @@ async def main() -> None:
         if TLS_PORT != PORT:
             tls = await _listen(
                 f"tiaotiaohou landing tls 0.0.0.0:{TLS_PORT}",
-                lambda: asyncio.start_server(handle, "0.0.0.0", TLS_PORT, ssl=tls_context()),
+                lambda: asyncio.start_server(handle, "0.0.0.0", TLS_PORT, ssl=tls_context(), backlog=BACKLOG),
             )
         if ORIGIN_PORT > 0 and ORIGIN_PORT != TLS_PORT:
             origin = await _listen(
                 f"tiaotiaohou origin https 0.0.0.0:{ORIGIN_PORT}",
-                lambda: asyncio.start_server(handle_origin, "0.0.0.0", ORIGIN_PORT, ssl=tls_context(http=True)),
+                lambda: asyncio.start_server(handle_origin, "0.0.0.0", ORIGIN_PORT, ssl=tls_context(http=True), backlog=BACKLOG),
             )
     else:
         print("tiaotiaohou origin skipped (no cert)", flush=True)

@@ -399,6 +399,15 @@ async fn open_spread(cfg: Config, job: Job, lanes: Arc<Lanes>, stats: Arc<Stats>
         crate::vps::open(cfg, host, port, reply).await;
         return;
     }
+    if cfg.direct_for_interactive(&host, port) {
+        match crate::vps::open_plain(&cfg, &host, port).await {
+            Ok(tunnel) => {
+                let _ = reply.send(Ok(tunnel));
+                return;
+            }
+            Err(_) => {}
+        }
+    }
     let reply = if crate::config::is_interactive_host(&host) {
         match crate::ws::open_or_return(cfg.clone(), host.clone(), port, reply).await {
             None => return,
