@@ -16,6 +16,7 @@ import 'diagnostics.dart';
 import 'flags.dart';
 import 'i18n.dart';
 import 'look.dart';
+import 'mac_proxy_helper.dart';
 import 'node_probe.dart';
 import 'nodes.dart';
 import 'share_book.dart';
@@ -92,6 +93,9 @@ class _HomePageState extends State<HomePage> {
   DateTime? _connectedAt;
   Timer? _timer;
   var _appliedProxy = false;
+  var _askedProxyHelper = false;
+  var _proxyAttempted = false;
+  var _proxyBusy = false;
   var _nav = 0;
   var _didAutoConnect = false;
   var _closing = false;
@@ -141,7 +145,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     final http = prefs.getInt('http') ?? 8080;
-    if (!_running && !_appliedProxy) {
+    if (!Platform.isMacOS && !_running && !_appliedProxy) {
       await SystemProxy.clearLocal();
     }
     if (!mounted) return;
@@ -181,6 +185,13 @@ class _HomePageState extends State<HomePage> {
       _quotaLine = prefs.getString('worker_usage_home') ?? '';
       _subError = prefs.getString('sub_last_error') ?? '';
     });
+    if (Platform.isMacOS && _systemProxy && !_askedProxyHelper) {
+      _askedProxyHelper = true;
+      final outcome = await MacProxyHelper.ensureInstalled();
+      if (!mounted) return;
+      if (outcome.failed) _show(outcome.message!);
+      if (!_running && !_appliedProxy) await SystemProxy.clearLocal();
+    }
     _subTimer ??= Timer.periodic(subRefreshEvery, (_) => _refreshSub(silent: true));
     if (await subscriptionIsStale()) {
       await _refreshSub(silent: true);
@@ -376,6 +387,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _connect() async {
     if (_closing) return;
     _userStop = false;
+    _proxyAttempted = false;
     if (!_switching) {
       _skipped.clear();
       _failAnnounced = false;
@@ -488,14 +500,20 @@ class _HomePageState extends State<HomePage> {
     }
     if (phase == 'up') {
       if (_closing) return;
-      if (_systemProxy && !_appliedProxy) {
-        final proxyError = await SystemProxy.enable(_http, bypass: _bypass, socksPort: _socks);
-        if (_closing) {
-          await SystemProxy.clearLocal();
-          return;
+      if (_systemProxy && !_appliedProxy && !_proxyAttempted && !_proxyBusy) {
+        _proxyBusy = true;
+        _proxyAttempted = true;
+        try {
+          final proxyError = await SystemProxy.enable(_http, bypass: _bypass, socksPort: _socks);
+          if (_closing) {
+            await SystemProxy.clearLocal();
+            return;
+          }
+          _appliedProxy = proxyError == null;
+          if (proxyError != null && mounted) _show(proxyError);
+        } finally {
+          _proxyBusy = false;
         }
-        _appliedProxy = proxyError == null;
-        if (proxyError != null && mounted) _show(proxyError);
       }
       if (!mounted || _closing) return;
       final wasUp = _status == '已连接';

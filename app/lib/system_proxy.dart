@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'mac_proxy_helper.dart';
+
 class SystemProxy {
   static Future<String?> enable(int port, {List<String> bypass = const [], int socksPort = 1080}) async {
     if (Platform.isWindows) return _windows(true, port, bypass);
@@ -231,6 +233,12 @@ class SystemProxy {
   }
 
   static Future<void> _macClearLocal() async {
+    if (await MacProxyHelper.ready()) {
+      try {
+        await MacProxyHelper.send('CLEAR 0');
+        return;
+      } catch (_) {}
+    }
     for (final service in await _macServices()) {
       final proxy = await _macWebProxy(service);
       final socks = await _macSocksProxy(service);
@@ -243,6 +251,12 @@ class SystemProxy {
   }
 
   static Future<void> _macClearPort(int port) async {
+    if (await MacProxyHelper.ready()) {
+      try {
+        await MacProxyHelper.send('CLEAR $port');
+        return;
+      } catch (_) {}
+    }
     for (final service in await _macServices()) {
       final proxy = await _macWebProxy(service);
       final socks = await _macSocksProxy(service);
@@ -260,15 +274,7 @@ class SystemProxy {
     await Process.run('networksetup', ['-setsocksfirewallproxystate', service, 'off']);
   }
 
-  static Future<String?> _mac(bool enable, int port, List<String> bypass, int socksPort) async {
-    final services = await _macServices();
-    if (services.isEmpty) return '没有可设置的网络服务';
-    if (!enable) {
-      for (final service in services) {
-        await _macOff(service);
-      }
-      return null;
-    }
+  static List<String> macBypassDomains(List<String> bypass) {
     final domains = <String>['localhost', '127.0.0.1', '*.local'];
     for (final host in bypass) {
       if (host.isEmpty) continue;
@@ -277,19 +283,34 @@ class SystemProxy {
         domains.add('*.$host');
       }
     }
-    var ok = 0;
-    for (final service in services) {
-      final web = await Process.run('networksetup', ['-setwebproxy', service, '127.0.0.1', '$port']);
-      final secure = await Process.run('networksetup', ['-setsecurewebproxy', service, '127.0.0.1', '$port']);
-      if (web.exitCode != 0 || secure.exitCode != 0) continue;
-      if (socksPort > 0) {
-        await Process.run('networksetup', ['-setsocksfirewallproxy', service, '127.0.0.1', '$socksPort']);
+    return domains;
+  }
+
+  static Future<String?> _mac(bool enable, int port, List<String> bypass, int socksPort) async {
+    if (!enable) {
+      if (await MacProxyHelper.ready()) {
+        try {
+          final reply = await MacProxyHelper.send('CLEAR 0');
+          return reply == 'ok' ? null : '设置系统代理失败';
+        } catch (_) {
+          return '设置系统代理失败';
+        }
       }
-      await Process.run('networksetup', ['-setproxybypassdomains', service, ...domains]);
-      ok++;
+      for (final service in await _macServices()) {
+        await _macOff(service);
+      }
+      return null;
     }
-    if (ok == 0) return '设置系统代理失败';
-    return null;
+    final installed = await MacProxyHelper.ensureInstalled();
+    if (installed.cancelled) return '需要管理员密码才能设置系统代理';
+    if (!installed.ok) return installed.message ?? '设置系统代理失败';
+    final command = MacProxyHelper.setCommand(port, socksPort, macBypassDomains(bypass));
+    if (command == null) return '设置系统代理失败';
+    try {
+      final reply = await MacProxyHelper.send(command);
+      if (reply == 'ok') return null;
+    } catch (_) {}
+    return '设置系统代理失败';
   }
 
   /// GNOME `ignore-hosts` 的 GVariant 文本。
