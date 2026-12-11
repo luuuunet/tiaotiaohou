@@ -56,7 +56,7 @@ pub async fn open_via_origin(cfg: &Config, addr: std::net::SocketAddr, host: &st
     headers.insert("x-rsq-host", host.parse().map_err(|_| "主机名不能放进请求头")?);
     headers.insert("x-rsq-port", port.to_string().parse().unwrap());
     headers.insert("x-rsq-exit", "direct".parse().unwrap());
-    let socket = dial_pinned(cfg, request, addr).await?;
+    let socket = dial_pinned(cfg, request, addr, true).await?;
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         relay(socket, tx).await;
@@ -162,7 +162,7 @@ async fn dial(
     headers.insert("x-rsq-port", port.to_string().parse().unwrap());
     headers.insert("x-rsq-exit", cfg.exit_for(host, port).parse().unwrap());
     if let Some(addr) = cfg.pinned_addr() {
-        return dial_pinned(cfg, request, addr).await;
+        return dial_pinned(cfg, request, addr, false).await;
     }
     match tokio::time::timeout(Duration::from_secs(12), connect_async(request)).await {
         Ok(Ok((socket, _))) => Ok(socket),
@@ -175,6 +175,7 @@ async fn dial_pinned(
     cfg: &Config,
     request: Request,
     addr: std::net::SocketAddr,
+    landing: bool,
 ) -> Result<tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
@@ -182,7 +183,12 @@ async fn dial_pinned(
         .map_err(|err| format!("TCP 连接失败: {err}"))?;
     crate::relay::tune(&tcp);
     let name = ServerName::try_from(cfg.host.clone()).map_err(|_| "SNI 不合法".to_string())?;
-    let tls = TlsConnector::from(Arc::new(crate::engine::tls_config(b"http/1.1")?));
+    let config = if landing {
+        crate::vps::landing_tls_config()?
+    } else {
+        crate::engine::tls_config(b"http/1.1")?
+    };
+    let tls = TlsConnector::from(Arc::new(config));
     let tls = tokio::time::timeout(Duration::from_secs(10), tls.connect(name, tcp))
         .await
         .map_err(|_| "TLS 握手超时".to_string())?

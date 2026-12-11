@@ -66,14 +66,11 @@ pub async fn open(cfg: Config, host: String, port: u16, reply: oneshot::Sender<R
     }
 }
 
+/// WhatsApp、Telegram 这类长连接直连落地 IP 的 443 HTTPS。
 pub async fn open_plain(cfg: &Config, host: &str, port: u16) -> Result<Tunnel, String> {
     let (ip, _) = cfg.udp_endpoint()?;
     let origin = SocketAddr::new(ip.parse().map_err(|_| "落地地址不是 IP")?, 443);
-    if let Ok(tunnel) = crate::ws::open_via_origin(cfg, origin, host, port).await {
-        return Ok(tunnel);
-    }
-    let stream = dial_tls(cfg, &ip, 8443).await?;
-    finish_open(stream, cfg, host, port).await
+    crate::ws::open_via_origin(cfg, origin, host, port).await
 }
 
 async fn open_inner(cfg: Config, host: String, port: u16) -> Result<Tunnel, String> {
@@ -192,22 +189,6 @@ pub async fn udp_send(cfg: &Config, sock: &UdpSocket, host: &str, port: u16, pay
     Ok(())
 }
 
-async fn dial_tls(cfg: &Config, host: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    install_crypto();
-    let addr = SocketAddr::new(host.parse().map_err(|_| "落地地址不是 IP")?, port);
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "落地 TLS 超时".to_string())?
-        .map_err(|err| format!("落地 TLS 失败: {err}"))?;
-    crate::relay::tune(&tcp);
-    let name = ServerName::try_from(cfg.host.clone()).map_err(|_| "VPS 主机名不合法".to_string())?;
-    let tls = TlsConnector::from(Arc::new(tls_insecure()?));
-    tokio::time::timeout(Duration::from_secs(10), tls.connect(name, tcp))
-        .await
-        .map_err(|_| "落地 TLS 超时".to_string())?
-        .map_err(|err| format!("落地 TLS 失败: {err}"))
-}
-
 async fn dial(cfg: &Config) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     install_crypto();
     let addr = vps_addr(cfg).await?;
@@ -229,6 +210,14 @@ fn tls_insecure() -> Result<ClientConfig, String> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerCert))
         .with_no_client_auth();
+    Ok(config)
+}
+
+/// 直连落地 IP 的 443。证书是这台机器自己的，不一定在公共根证书里。
+pub(crate) fn landing_tls_config() -> Result<ClientConfig, String> {
+    install_crypto();
+    let mut config = tls_insecure()?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
 
